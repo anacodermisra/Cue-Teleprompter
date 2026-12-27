@@ -208,8 +208,8 @@ class VoiceFollowEngine(
         micRecorder.startAudioRecording(outputFile)
     }
 
-    fun stopAudioRecording() {
-        micRecorder.stopAudioRecording()
+    fun stopAudioRecordingAndAwait(timeoutMs: Long = 2000L) {
+        micRecorder.stopAudioRecordingAndAwait(timeoutMs)
     }
 
     fun resetSession() {

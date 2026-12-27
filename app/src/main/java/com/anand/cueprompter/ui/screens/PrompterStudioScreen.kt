@@ -320,11 +320,9 @@ fun PrompterStudioScreen(
                 when (event) {
                     is VideoRecordEvent.Start -> isRecording = true
                     is VideoRecordEvent.Finalize -> {
-                        voiceEngine.stopAudioRecording()
                         val shouldDiscard = discardNextRecording
                         discardNextRecording = false
                         isRecording = false
-                        isRunning = false
                         val vFile = tempVideoFile
                         val aFile = tempAudioFile
                         val outName = pendingDisplayName
@@ -332,26 +330,47 @@ fun PrompterStudioScreen(
                         tempAudioFile = null
 
                         if (shouldDiscard) {
-                            vFile?.delete()
-                            aFile?.delete()
-                            resetScriptPosition()
-                            Toast.makeText(context, "Take discarded — ready to retake", Toast.LENGTH_SHORT).show()
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    voiceEngine.stopAudioRecordingAndAwait(1500L)
+                                }
+                                isRunning = false
+                                vFile?.delete()
+                                aFile?.delete()
+                                resetScriptPosition()
+                                Toast.makeText(context, "Take discarded — ready to retake", Toast.LENGTH_SHORT).show()
+                            }
                         } else if (!event.hasError() && vFile != null && aFile != null) {
                             scope.launch {
                                 Toast.makeText(context, "Saving video...", Toast.LENGTH_SHORT).show()
-                                val savedUri = withContext(Dispatchers.IO) {
+                                val result = withContext(Dispatchers.IO) {
+                                    // Flush & finalize AAC .m4a (writes moov atom) BEFORE muxing!
+                                    voiceEngine.stopAudioRecordingAndAwait(2500L)
                                     SharedMicRecorder.muxVideoAndAudioToGallery(context, vFile, aFile, outName)
                                 }
-                                if (savedUri != null) {
-                                    Toast.makeText(context, "Saved to Movies/Cue", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    Toast.makeText(context, "Could not mux video/audio", Toast.LENGTH_SHORT).show()
+                                isRunning = false
+                                when {
+                                    result.uri != null && result.hasAudio -> {
+                                        Toast.makeText(context, "Saved with audio to Movies/Cue", Toast.LENGTH_SHORT).show()
+                                    }
+                                    result.uri != null && !result.hasAudio -> {
+                                        Toast.makeText(context, "Saved (WARNING: no audio track captured)", Toast.LENGTH_LONG).show()
+                                    }
+                                    else -> {
+                                        Toast.makeText(context, "Could not save video: ${result.error}", Toast.LENGTH_LONG).show()
+                                    }
                                 }
                             }
                         } else {
-                            vFile?.delete()
-                            aFile?.delete()
-                            Toast.makeText(context, "Recording stopped: ${event.cause?.message}", Toast.LENGTH_SHORT).show()
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    voiceEngine.stopAudioRecordingAndAwait(1500L)
+                                }
+                                isRunning = false
+                                vFile?.delete()
+                                aFile?.delete()
+                                Toast.makeText(context, "Recording stopped: ${event.cause?.message}", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     }
                 }

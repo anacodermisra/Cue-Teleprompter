@@ -14,8 +14,11 @@ import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.util.Log
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
@@ -23,6 +26,9 @@ import kotlin.math.sqrt
  * Opens ONE AudioRecord mic stream (16 kHz mono PCM16) and fans each chunk out to:
  *  1) Offline Vosk speech recognition (via onPcmChunk)
  *  2) Optional AAC-LC .m4a file encoding (via MediaCodec + MediaMuxer) when recording video
+ *
+ * Uses a CountDownLatch on stopAudioRecordingAndAwait() so the .m4a file is guaranteed
+ * to be flushed, finalized (moov atom written), and closed BEFORE muxVideoAndAudioToGallery runs.
  */
 class SharedMicRecorder(
     private val onPcmChunk: (bytes: ByteArray, length: Int, rmsNormalized: Float) -> Unit
@@ -34,6 +40,9 @@ class SharedMicRecorder(
 
     @Volatile
     private var pendingAudioFile: File? = null
+
+    @Volatile
+    private var encoderFinishLatch: CountDownLatch? = null
 
     @SuppressLint("MissingPermission")
     fun start() {
@@ -53,11 +62,15 @@ class SharedMicRecorder(
                     AudioFormat.ENCODING_PCM_16BIT,
                     minBuf
                 )
+            }.onFailure {
+                Log.e(TAG, "AudioRecord creation failed", it)
             }.getOrNull()
 
             if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
+                Log.e(TAG, "AudioRecord failed to initialize")
                 running.set(false)
                 record?.release()
+                encoderFinishLatch?.countDown()
                 return@Thread
             }
             audioRecord = record
@@ -71,29 +84,41 @@ class SharedMicRecorder(
             val bufferInfo = MediaCodec.BufferInfo()
 
             fun closeEncoder() {
+                if (codec == null && muxer == null) {
+                    encoderFinishLatch?.countDown()
+                    return
+                }
+                Log.d(TAG, "Closing AAC encoder (samplesWritten=$totalSamplesWritten, muxerStarted=$muxerStarted)")
                 runCatching {
-                    if (codec != null) {
-                        val inIdx = codec!!.dequeueInputBuffer(10_000)
+                    codec?.let { activeCodec ->
+                        val inIdx = activeCodec.dequeueInputBuffer(50_000)
                         if (inIdx >= 0) {
-                            codec!!.queueInputBuffer(
+                            activeCodec.queueInputBuffer(
                                 inIdx, 0, 0,
                                 totalSamplesWritten * 1_000_000L / SAMPLE_RATE,
                                 MediaCodec.BUFFER_FLAG_END_OF_STREAM
                             )
                         }
-                        drainCodec(codec!!, muxer, muxerTrack, muxerStarted, bufferInfo, endOfStream = true) { track, started ->
+                        drainCodec(activeCodec, muxer, muxerTrack, muxerStarted, bufferInfo, endOfStream = true) { track, started ->
                             muxerTrack = track
                             muxerStarted = started
                         }
                     }
-                }
+                }.onFailure { Log.e(TAG, "Error flushing AAC encoder", it) }
+
                 runCatching { codec?.stop(); codec?.release() }
+                    .onFailure { Log.e(TAG, "Error releasing codec", it) }
                 runCatching { if (muxerStarted) muxer?.stop(); muxer?.release() }
+                    .onFailure { Log.e(TAG, "Error stopping audio muxer", it) }
+
+                val finishedFile = pendingAudioFile
+                Log.d(TAG, "AAC encoder closed. File=${finishedFile?.name} size=${finishedFile?.length() ?: -1}")
                 codec = null
                 muxer = null
                 muxerTrack = -1
                 muxerStarted = false
                 totalSamplesWritten = 0L
+                encoderFinishLatch?.countDown()
             }
 
             try {
@@ -119,6 +144,11 @@ class SharedMicRecorder(
                                 }
                                 muxer = MediaMuxer(targetFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                                 totalSamplesWritten = 0L
+                                Log.d(TAG, "Started AAC encoder -> ${targetFile.absolutePath}")
+                            }.onFailure {
+                                Log.e(TAG, "Failed to start AAC encoder", it)
+                                codec = null
+                                muxer = null
                             }
                         }
                     } else if (!recordingAudio.get() && codec != null) {
@@ -129,7 +159,7 @@ class SharedMicRecorder(
                     onPcmChunk(pcmBuf, read, rms)
 
                     codec?.let { activeCodec ->
-                        val inIdx = activeCodec.dequeueInputBuffer(10_000)
+                        val inIdx = activeCodec.dequeueInputBuffer(20_000)
                         if (inIdx >= 0) {
                             val inBuf = activeCodec.getInputBuffer(inIdx)
                             inBuf?.clear()
@@ -155,18 +185,29 @@ class SharedMicRecorder(
 
     fun startAudioRecording(outputFile: File) {
         pendingAudioFile = outputFile
+        encoderFinishLatch = CountDownLatch(1)
         recordingAudio.set(true)
         if (!running.get()) start()
     }
 
-    fun stopAudioRecording() {
+    /**
+     * Signals the encoder to stop and blocks until the .m4a file is completely finalized
+     * and closed on disk (moov atom written).
+     */
+    fun stopAudioRecordingAndAwait(timeoutMs: Long = 2000L) {
+        val latch = encoderFinishLatch
         recordingAudio.set(false)
+        if (latch != null && running.get()) {
+            runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }
+        }
     }
 
     fun stop() {
+        val latch = encoderFinishLatch
         recordingAudio.set(false)
         running.set(false)
-        runCatching { workerThread?.join(600L) }
+        runCatching { latch?.await(1500L, TimeUnit.MILLISECONDS) }
+        runCatching { workerThread?.join(1500L) }
         workerThread = null
     }
 
@@ -183,10 +224,10 @@ class SharedMicRecorder(
         var started = currentlyStarted
         var tries = 0
         while (true) {
-            val outIdx = codec.dequeueOutputBuffer(bufferInfo, if (endOfStream) 10_000 else 0)
+            val outIdx = codec.dequeueOutputBuffer(bufferInfo, if (endOfStream) 20_000 else 0)
             when {
                 outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                    if (!endOfStream || ++tries > 5) break
+                    if (!endOfStream || ++tries > 10) break
                 }
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     if (!started && muxer != null) {
@@ -194,6 +235,7 @@ class SharedMicRecorder(
                         muxer.start()
                         started = true
                         onState(track, started)
+                        Log.d(TAG, "Audio muxer started (track=$track, fmt=${codec.outputFormat})")
                     }
                 }
                 outIdx >= 0 -> {
@@ -229,23 +271,38 @@ class SharedMicRecorder(
     }
 
     companion object {
+        private const val TAG = "CueAudio"
         const val SAMPLE_RATE = 16_000
-        private const val CHUNK_BYTES = 1536
+        private const val CHUNK_BYTES = 2048
+
+        data class MuxResult(val uri: Uri?, val hasAudio: Boolean, val error: String? = null)
 
         fun muxVideoAndAudioToGallery(
             context: Context,
             videoFile: File,
             audioFile: File,
             displayName: String
-        ): Uri? {
+        ): MuxResult {
             val tempOut = File(context.cacheDir, "muxed_${System.currentTimeMillis()}.mp4")
+            var videoExtractor: MediaExtractor? = null
+            var audioExtractor: MediaExtractor? = null
+            var muxer: MediaMuxer? = null
             return try {
-                val videoExtractor = MediaExtractor().apply { setDataSource(videoFile.absolutePath) }
-                val audioExtractor = if (audioFile.exists() && audioFile.length() > 256) {
-                    runCatching { MediaExtractor().apply { setDataSource(audioFile.absolutePath) } }.getOrNull()
-                } else null
+                Log.d(TAG, "Muxing video=${videoFile.length()} bytes, audio=${audioFile.length()} bytes")
+                videoExtractor = MediaExtractor().apply { setDataSource(videoFile.absolutePath) }
 
-                val muxer = MediaMuxer(tempOut.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                audioExtractor = if (audioFile.exists() && audioFile.length() > 128) {
+                    runCatching {
+                        MediaExtractor().apply { setDataSource(audioFile.absolutePath) }
+                    }.onFailure {
+                        Log.e(TAG, "Failed to open audio file for muxing", it)
+                    }.getOrNull()
+                } else {
+                    Log.w(TAG, "Audio file missing or too small: exists=${audioFile.exists()} len=${audioFile.length()}")
+                    null
+                }
+
+                muxer = MediaMuxer(tempOut.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
                 var videoTrackIn = -1
                 for (i in 0 until videoExtractor.trackCount) {
@@ -256,10 +313,7 @@ class SharedMicRecorder(
                     }
                 }
                 if (videoTrackIn < 0) {
-                    videoExtractor.release()
-                    audioExtractor?.release()
-                    muxer.release()
-                    return null
+                    return MuxResult(null, false, "No video track found")
                 }
                 videoExtractor.selectTrack(videoTrackIn)
                 val videoTrackOut = muxer.addTrack(videoExtractor.getTrackFormat(videoTrackIn))
@@ -290,6 +344,7 @@ class SharedMicRecorder(
                     videoExtractor.advance()
                 }
 
+                var audioSamplesMuxed = 0
                 if (audioExtractor != null && audioTrackOut >= 0) {
                     while (true) {
                         info.offset = 0
@@ -299,13 +354,14 @@ class SharedMicRecorder(
                         info.flags = audioExtractor.sampleFlags
                         muxer.writeSampleData(audioTrackOut, buf, info)
                         audioExtractor.advance()
+                        audioSamplesMuxed++
                     }
                 }
 
                 muxer.stop()
                 muxer.release()
-                videoExtractor.release()
-                audioExtractor?.release()
+                muxer = null
+                Log.d(TAG, "Mux complete: audioSamplesMuxed=$audioSamplesMuxed")
 
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
@@ -320,10 +376,14 @@ class SharedMicRecorder(
                         tempOut.inputStream().use { inp -> inp.copyTo(out) }
                     }
                 }
-                uri
-            } catch (_: Exception) {
-                null
+                MuxResult(uri, hasAudio = audioSamplesMuxed > 0)
+            } catch (e: Exception) {
+                Log.e(TAG, "Mux failed", e)
+                MuxResult(null, false, e.message)
             } finally {
+                runCatching { videoExtractor?.release() }
+                runCatching { audioExtractor?.release() }
+                runCatching { muxer?.release() }
                 tempOut.delete()
                 videoFile.delete()
                 audioFile.delete()
