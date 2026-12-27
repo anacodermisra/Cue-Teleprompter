@@ -168,8 +168,10 @@ fun PrompterStudioScreen(
     // Cleanup on exit
     DisposableEffect(Unit) {
         onDispose {
-            voiceEngine.stop()
             activeRecording?.stop()
+            voiceEngine.stop()
+            tempVideoFile?.delete()
+            tempAudioFile?.delete()
         }
     }
 
@@ -229,11 +231,11 @@ fun PrompterStudioScreen(
         }
     }
 
-    // Voice-Follow auto-start / stop
-    LaunchedEffect(isRunning, settings.scrollMode) {
+    // Voice-Follow auto-start / stop (never kill shared mic while actively recording)
+    LaunchedEffect(isRunning, settings.scrollMode, isRecording) {
         if (isRunning && settings.scrollMode == ScrollMode.VOICE_FOLLOW) {
             voiceEngine.start()
-        } else {
+        } else if (!isRecording) {
             voiceEngine.stop()
         }
     }
@@ -312,13 +314,16 @@ fun PrompterStudioScreen(
         pendingDisplayName = name
 
         val fileOutput = FileOutputOptions.Builder(vidFile).build()
-        voiceEngine.startAudioRecording(audFile)
 
         activeRecording = capture.output
             .prepareRecording(context, fileOutput)
             .start(ContextCompat.getMainExecutor(context)) { event ->
                 when (event) {
-                    is VideoRecordEvent.Start -> isRecording = true
+                    is VideoRecordEvent.Start -> {
+                        // Start audio inside Start callback so audio & video stay synced
+                        voiceEngine.startAudioRecording(audFile)
+                        isRecording = true
+                    }
                     is VideoRecordEvent.Finalize -> {
                         val shouldDiscard = discardNextRecording
                         discardNextRecording = false
@@ -548,6 +553,10 @@ fun PrompterStudioScreen(
                             isExposureLocked = locked
                             val camControl = cameraRef?.cameraControl
                             if (locked) {
+                                if (previewView.width == 0 || previewView.height == 0) {
+                                    isExposureLocked = false
+                                    return@Surface
+                                }
                                 val center = previewView.meteringPointFactory.createPoint(
                                     previewView.width / 2f,
                                     previewView.height / 2f

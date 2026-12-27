@@ -184,6 +184,10 @@ class SharedMicRecorder(
     }
 
     fun startAudioRecording(outputFile: File) {
+        val prevLatch = encoderFinishLatch
+        if (prevLatch != null && prevLatch.count > 0) {
+            runCatching { prevLatch.await(1000L, TimeUnit.MILLISECONDS) }
+        }
         pendingAudioFile = outputFile
         encoderFinishLatch = CountDownLatch(1)
         recordingAudio.set(true)
@@ -227,7 +231,7 @@ class SharedMicRecorder(
             val outIdx = codec.dequeueOutputBuffer(bufferInfo, if (endOfStream) 20_000 else 0)
             when {
                 outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                    if (!endOfStream || ++tries > 10) break
+                    if (!endOfStream || ++tries > 40) break
                 }
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     if (!started && muxer != null) {
@@ -334,23 +338,29 @@ class SharedMicRecorder(
                 val buf = ByteBuffer.allocate(1024 * 1024)
                 val info = MediaCodec.BufferInfo()
 
+                var firstVideoPts = -1L
                 while (true) {
                     info.offset = 0
                     info.size = videoExtractor.readSampleData(buf, 0)
                     if (info.size < 0) break
-                    info.presentationTimeUs = videoExtractor.sampleTime
+                    val rawPts = videoExtractor.sampleTime
+                    if (firstVideoPts < 0L) firstVideoPts = rawPts
+                    info.presentationTimeUs = (rawPts - firstVideoPts).coerceAtLeast(0L)
                     info.flags = videoExtractor.sampleFlags
                     muxer.writeSampleData(videoTrackOut, buf, info)
                     videoExtractor.advance()
                 }
 
                 var audioSamplesMuxed = 0
+                var firstAudioPts = -1L
                 if (audioExtractor != null && audioTrackOut >= 0) {
                     while (true) {
                         info.offset = 0
                         info.size = audioExtractor.readSampleData(buf, 0)
                         if (info.size < 0) break
-                        info.presentationTimeUs = audioExtractor.sampleTime
+                        val rawPts = audioExtractor.sampleTime
+                        if (firstAudioPts < 0L) firstAudioPts = rawPts
+                        info.presentationTimeUs = (rawPts - firstAudioPts).coerceAtLeast(0L)
                         info.flags = audioExtractor.sampleFlags
                         muxer.writeSampleData(audioTrackOut, buf, info)
                         audioExtractor.advance()
@@ -372,8 +382,16 @@ class SharedMicRecorder(
                 }
                 val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
                 if (uri != null) {
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        tempOut.inputStream().use { inp -> inp.copyTo(out) }
+                    val copied = runCatching {
+                        val outStream = context.contentResolver.openOutputStream(uri)
+                            ?: error("openOutputStream returned null")
+                        outStream.use { out ->
+                            tempOut.inputStream().use { inp -> inp.copyTo(out) }
+                        }
+                    }.isSuccess
+                    if (!copied) {
+                        runCatching { context.contentResolver.delete(uri, null, null) }
+                        return MuxResult(null, false, "Failed to write video to gallery")
                     }
                 }
                 MuxResult(uri, hasAudio = audioSamplesMuxed > 0)
