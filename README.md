@@ -15,8 +15,33 @@
 - **Camera & Media:** CameraX (`1.4.1`), `AudioRecord`, `MediaCodec` (AAC-LC), `MediaMuxer`, `MediaStore`
 - **Offline Speech:** `vosk-android` (`0.3.47`) with `vosk-model-small-en-us-0.15`
 
-## Build
+## Install & Run (Android)
+
+### Option 1: Direct APK (Easiest)
+1. Download **`Cue-v1.0.0.apk`** from [GitHub Releases](https://github.com/anacodermisra/Cue-Teleprompter/releases/tag/v1.0.0).
+2. Open the APK on your Android phone and allow **Install unknown apps** if prompted. *(If Google Play Protect shows a warning for an indie debug-signed APK, tap **More details → Install anyway**.)*
+3. Grant **Camera**, **Microphone**, and (optional for Float mode) **Display over other apps** permissions.
+
+### Option 2: Auto-Updates via Obtainium
+Paste `https://github.com/anacodermisra/Cue-Teleprompter` into **Obtainium** to receive future GitHub releases automatically.
+
+### Option 3: Build from Source
 ```bash
 ./gradlew assembleDebug
 ```
 Output APK: `app/build/outputs/apk/debug/app-debug.apk`
+
+---
+
+## Publishing Roadmap (Google Play & Apple App Store)
+
+### Google Play Store (Android)
+1. **Play Console Account:** Register ($25 one-time fee) and complete ID verification.
+2. **Signed Release `.aab`:** Generate a release keystore (`.jks`), configure `signingConfigs` + ProGuard/R8 keep rules for Vosk/JNA in `app/build.gradle.kts`, and run `./gradlew bundleRelease` to generate `app-release.aab`.
+3. **Store Listing & Privacy:** Add a Privacy Policy URL (stating all scripts, audio, and video stay offline on-device), complete the Data Safety form (*No data collected or shared*), and upload screenshots + 512×512 icon + 1024×500 feature graphic.
+4. **Closed Testing (New Personal Accounts):** Run a 14-day closed test with 12+ opted-in testers before unlocking Production rollout.
+
+### Apple App Store (iOS)
+* **Codebase Note:** This repository is native Android (Kotlin + Jetpack Compose + CameraX). An iOS release requires a Swift/SwiftUI + `AVFoundation` port in Xcode (or a cross-platform rewrite).
+* **Platform Difference:** iOS does not permit floating overlays above the stock Camera app, so iOS relies on the built-in Camera Studio (`SFSpeechRecognizer` works natively alongside `AVCaptureSession`).
+* **Launch Checklist:** Apple Developer Program ($99/year) + Xcode on macOS → `NSCameraUsageDescription`, `NSMicrophoneUsageDescription`, `NSSpeechRecognitionUsageDescription` → TestFlight → App Store Review.
